@@ -22,14 +22,20 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[clap(author, version, about, long_about = None)]
 struct Args {
     /// Path to input FASTQ file (supports both uncompressed and gzipped formats)
+    /// 
+    /// Supported formats: .fq, .fastq, .fq.gz, .fastq.gz
     #[clap(short, long, value_parser, value_name = "FILE")]
     input: PathBuf,
 
-    /// Path to output FASTQ file (will be gzipped if extension is .gz)
+    /// Path to output FASTQ file （output will be automatically compressed if filename ends with .gz）
+    /// 
+    /// GZIP compression will significantly reduce processing speed
     #[clap(short, long, value_parser, value_name = "FILE")]
     output: PathBuf,
 
     /// Comma-separated regions in format start:end (e.g., 7:16,23:32,38:47)
+    /// 
+    /// Positions are 1-based (first base is position 1)
     #[clap(short, long, value_parser, value_name = "REGIONS")]
     regions: String,
 
@@ -38,10 +44,14 @@ struct Args {
     threads: usize,
     
     /// Batch size for processing (number of records processed in one batch)
+    /// 
+    /// Higher values use more memory but may improve performance
     #[clap(short, long, value_parser, default_value_t = 100000)]
     batch_size: usize,
     
     /// Buffer size for channel between reader and writer
+    /// 
+    /// Adjust this for better throughput with large files
     #[clap(long, value_parser, default_value_t = 500)]
     buffer_size: usize,
 }
