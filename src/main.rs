@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use bio::io::fastq;
 use clap::Parser;
 use crossbeam::channel;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -34,15 +34,15 @@ struct Args {
     regions: String,
 
     /// Number of threads to use for parallel processing
-    #[clap(short, long, value_parser, default_value_t = num_cpus::get(), hide_default_value = true)]
+    #[clap(short, long, value_parser, default_value_t = num_cpus::get(), hide = true)]
     threads: usize,
     
     /// Batch size for processing (number of records processed in one batch)
-    #[clap(short, long, value_parser, default_value_t = 50000)]
+    #[clap(short, long, value_parser, default_value_t = 100000)]
     batch_size: usize,
     
     /// Buffer size for channel between reader and writer
-    #[clap(long, value_parser, default_value_t = 50)]
+    #[clap(long, value_parser, default_value_t = 500)]
     buffer_size: usize,
 }
 
@@ -173,7 +173,7 @@ fn main() -> Result<()> {
         .build_global()
         .unwrap();
     
-    println!("Using {} threads for parallel processing", args.threads);
+    // println!("Using {} threads for parallel processing", args.threads);
     
     // Parse regions
     let regions: Vec<Region> = args.regions
@@ -337,13 +337,14 @@ fn main() -> Result<()> {
     
     // Create appropriate reader
     let reader: Box<dyn io::Read> = if is_input_gzipped {
-        Box::new(GzDecoder::new(input_file))
+        // 使用MultiGzDecoder支持多段gzip文件
+        Box::new(MultiGzDecoder::new(input_file))
     } else {
         Box::new(input_file)
     };
     
     // Read FASTQ records
-    let reader = BufReader::new(reader);
+    let reader = BufReader::with_capacity(16 * 1024 * 1024, reader);
     let fastq_reader = fastq::Reader::new(reader);
     
     // Batch read and send records
