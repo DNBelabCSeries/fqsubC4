@@ -1,157 +1,23 @@
+pub mod cli;
+pub mod processor;
+pub mod types;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use crossbeam::channel;
-use flate2::write::GzEncoder;
-use flate2::Compression;
 use indicatif::{ProgressBar, ProgressStyle};
-use mimalloc::MiMalloc;
 use needletail::parse_fastx_file;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+use crate::extractor::cli::{Args, Region};
+use crate::extractor::processor::process_batch;
+use crate::extractor::types::{PackedBatch, ProcessedBatch};
 
-/// Extracts regions from FASTQ sequences
-#[derive(Parser, Debug)]
-#[clap(author, version, about, long_about = None)]
-struct Args {
-    /// Path to input FASTQ file (supports both uncompressed and gzipped formats)
-    ///
-    /// Supported formats: .fq, .fastq, .fq.gz, .fastq.gz
-    #[clap(short, long, value_parser, value_name = "FILE")]
-    input: PathBuf,
-
-    /// Path to output FASTQ file （output will be automatically compressed if filename ends with .gz）
-    ///
-    /// GZIP compression will significantly reduce processing speed
-    #[clap(short, long, value_parser, value_name = "FILE")]
-    output: PathBuf,
-
-    /// Comma-separated regions in format start:end (e.g., 7:16,23:32,38:47)
-    ///
-    /// Positions are 1-based (first base is position 1)
-    #[clap(short, long, value_parser, value_name = "REGIONS")]
-    regions: String,
-
-    /// Number of threads to use for parallel processing
-    #[clap(short, long, value_parser, default_value_t = num_cpus::get())]
-    threads: usize,
-}
-
-#[derive(Debug, Clone)]
-struct Region {
-    start: usize,
-    end: usize,
-}
-
-impl Region {
-    fn parse(s: &str) -> Result<Self> {
-        let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() != 2 {
-            anyhow::bail!("Invalid region format: {}", s);
-        }
-
-        let start = parts[0]
-            .parse::<usize>()
-            .with_context(|| format!("Failed to parse start position: {}", parts[0]))?;
-        let end = parts[1]
-            .parse::<usize>()
-            .with_context(|| format!("Failed to parse end position: {}", parts[1]))?;
-
-        if start >= end {
-            anyhow::bail!(
-                "Start position must be less than end position: {}:{}",
-                start,
-                end
-            );
-        }
-
-        // Fastq positions are 1-based, but we'll use 0-based internally
-        Ok(Region {
-            start: start - 1,
-            end,
-        })
-    }
-}
-
-#[derive(Debug, Clone)]
-struct FastqRecord {
-    id: Vec<u8>,
-    seq: Vec<u8>,
-    qual: Vec<u8>,
-}
-
-#[derive(Debug, Clone)]
-struct RecordBatch {
-    records: Vec<FastqRecord>,
-    batch_index: usize,
-}
-
-// Struct to hold a batch of processed records
-struct ProcessedBatch {
-    data: Vec<u8>,       // Compressed or raw data
-    record_count: usize, // Number of records in this batch (for statistics)
-    batch_index: usize,
-}
-
-fn process_batch(batch: RecordBatch, regions: &[Region], compress: bool) -> Result<ProcessedBatch> {
-    let estimated_size = batch.records.len() * 150;
-    let mut raw_buffer = Vec::with_capacity(estimated_size);
-    let record_count = batch.records.len();
-
-    for record in &batch.records {
-        let seq = &record.seq;
-        let qual = &record.qual;
-
-        raw_buffer.push(b'@');
-        raw_buffer.extend_from_slice(&record.id);
-        raw_buffer.push(b'\n');
-
-        for region in regions {
-            let end = seq.len().min(region.end);
-            if region.start < end {
-                raw_buffer.extend_from_slice(&seq[region.start..end]);
-            }
-        }
-        raw_buffer.extend_from_slice(b"\n+\n");
-
-        for region in regions {
-            let end = qual.len().min(region.end);
-            if region.start < end {
-                raw_buffer.extend_from_slice(&qual[region.start..end]);
-            }
-        }
-        raw_buffer.push(b'\n');
-    }
-
-    // Compress if needed — use fast (level 1) for best speed/size tradeoff
-    let final_data = if compress {
-        let mut encoder = GzEncoder::new(
-            Vec::with_capacity(raw_buffer.len() / 2),
-            Compression::fast(),
-        );
-        encoder.write_all(&raw_buffer)?;
-        encoder.finish()?
-    } else {
-        raw_buffer
-    };
-
-    Ok(ProcessedBatch {
-        data: final_data,
-        record_count,
-        batch_index: batch.batch_index,
-    })
-}
-
-fn main() -> Result<()> {
-    // Initialize logger
-    env_logger::init();
-
+pub fn run() -> Result<()> {
     // Parse command line arguments
     let args = Args::parse();
 
@@ -162,13 +28,7 @@ fn main() -> Result<()> {
     // Check if output needs gzip compression
     let is_output_gzipped = output_path.extension().map_or(false, |ext| ext == "gz");
 
-    // Set up thread pool
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(args.threads)
-        .build_global()
-        .unwrap();
-
-    // println!("Using {} threads for parallel processing", args.threads);
+    let n_threads = args.threads.max(1);
 
     // Parse regions
     let regions: Vec<Region> = args
@@ -176,8 +36,6 @@ fn main() -> Result<()> {
         .split(',')
         .map(Region::parse)
         .collect::<Result<_>>()?;
-
-    // Region info is printed after spinner creation below
 
     // Statistics
     let total_records = Arc::new(AtomicUsize::new(0));
@@ -206,12 +64,12 @@ fn main() -> Result<()> {
     }
     progress_bar.println("Processing FASTQ file...");
 
-    // Create channel for sending record batches
-    const BUFFER_SIZE: usize = 500;
-    let (batch_sender, batch_receiver) = channel::bounded::<RecordBatch>(BUFFER_SIZE);
+    // 动态 BUFFER_SIZE，保证流水线充分流动同时通过背压控制内存
+    let buffer_size = n_threads * 2 + 4;
+    let (batch_sender, batch_receiver) = channel::bounded::<PackedBatch>(buffer_size);
 
     // Create channel for sending processed results
-    let (result_sender, result_receiver) = channel::bounded::<ProcessedBatch>(BUFFER_SIZE);
+    let (result_sender, result_receiver) = channel::bounded::<ProcessedBatch>(buffer_size);
 
     // Create channel for termination signal
     let (done_sender, done_receiver) = channel::bounded::<()>(1);
@@ -220,7 +78,7 @@ fn main() -> Result<()> {
     let regions_arc = Arc::new(regions);
 
     // Start processing threads
-    let processing_thread_count = args.threads;
+    let processing_thread_count = n_threads;
     let processing_regions = regions_arc.clone();
 
     // Create multiple processing threads
@@ -263,9 +121,8 @@ fn main() -> Result<()> {
             let output_file = File::create(&output_path)
                 .with_context(|| format!("Failed to create output file: {:?}", output_path))?;
 
-            // Writer thread ONLY writes raw bytes now.
-            // Compression is handled by workers.
-            let mut writer = BufWriter::new(output_file);
+            // 使用 4MB 写入缓冲，减少系统调用次数
+            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, output_file);
 
             // Buffer for maintaining batch order
             let mut pending_batches = std::collections::BTreeMap::new();
@@ -300,23 +157,11 @@ fn main() -> Result<()> {
                         }
                     }
                     Err(_) => {
-                        // Channel closed, check if all batches are written
-                        if pending_batches.is_empty() {
-                            break;
+                        // Channel closed, BTreeMap 本身有序，into_values() 直接升序输出
+                        for batch in pending_batches.into_values() {
+                            writer.write_all(&batch.data)?;
+                            processed_records.fetch_add(batch.record_count, Ordering::Relaxed);
                         }
-
-                        // Write any remaining batches (in order)
-                        let mut batch_indexes: Vec<usize> =
-                            pending_batches.keys().cloned().collect();
-                        batch_indexes.sort();
-
-                        for idx in batch_indexes {
-                            if let Some(batch) = pending_batches.remove(&idx) {
-                                writer.write_all(&batch.data)?;
-                                processed_records.fetch_add(batch.record_count, Ordering::Relaxed);
-                            }
-                        }
-
                         break;
                     }
                 }
@@ -340,29 +185,25 @@ fn main() -> Result<()> {
 
     let mut batch_index = 0;
     const BATCH_SIZE: usize = 100_000;
-    let mut current_batch: Vec<FastqRecord> = Vec::with_capacity(BATCH_SIZE);
+    let mut current_batch = PackedBatch::with_capacity(batch_index, BATCH_SIZE);
     let mut record_count = 0;
 
     while let Some(record) = fastq_reader.next() {
         let record =
             record.with_context(|| format!("Failed to read FASTQ record {}", record_count + 1))?;
 
-        current_batch.push(FastqRecord {
-            id: record.id().to_vec(),
-            seq: record.seq().to_vec(),
-            qual: record.qual().unwrap_or(&[]).to_vec(),
-        });
+        current_batch.push(
+            record.id(),
+            record.seq().as_ref(),
+            record.qual().unwrap_or(&[]),
+        );
         record_count += 1;
-        total_records.fetch_add(1, Ordering::Relaxed);
 
-        if current_batch.len() >= BATCH_SIZE {
-            // 使用 mem::take 代替 clone 和 clear
-            let batch = RecordBatch {
-                records: std::mem::take(&mut current_batch),
-                batch_index,
-            };
+        if current_batch.record_count >= BATCH_SIZE {
+            let next_batch = PackedBatch::with_capacity(batch_index + 1, BATCH_SIZE);
+            let batch = std::mem::replace(&mut current_batch, next_batch);
 
-            current_batch = Vec::with_capacity(BATCH_SIZE);
+            total_records.fetch_add(BATCH_SIZE, Ordering::Relaxed);
 
             match batch_sender.send(batch) {
                 Ok(_) => {
@@ -373,22 +214,12 @@ fn main() -> Result<()> {
                 }
             }
         }
-
-        // 减少进度更新频率
-        if record_count % 500000 == 0 {
-            progress_bar.set_message(format!("Read {} records", record_count));
-            progress_bar.set_position(record_count as u64);
-        }
     }
 
     // Send last incomplete batch
     if !current_batch.is_empty() {
-        let batch = RecordBatch {
-            records: current_batch,
-            batch_index,
-        };
-
-        let _ = batch_sender.send(batch);
+        total_records.fetch_add(current_batch.record_count, Ordering::Relaxed);
+        let _ = batch_sender.send(current_batch);
     }
 
     // Close sender channel to notify processing threads no more batches
@@ -412,7 +243,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let total = total_records.load(Ordering::SeqCst);
+    let total = total_records.load(Ordering::Relaxed);
     progress_bar.finish_with_message(format!("Done! Processed {} records", total));
 
     println!("Results saved to: {:?}", output_path);
