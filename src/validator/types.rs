@@ -1,76 +1,96 @@
 use std::collections::HashMap;
 
-pub struct PackedBatch {
-    pub base_idx: u64,
-    pub record_count: usize,
-    pub seq_buf: Vec<u8>,
-    pub qual_buf: Vec<u8>,
-    pub id_buf: Vec<u8>,
-    pub seq_lens: Vec<u32>,
-    pub qual_lens: Vec<u32>,
-    pub id_lens: Vec<u32>,
-}
-
-impl PackedBatch {
-    pub fn with_capacity(n: usize) -> Self {
-        PackedBatch {
-            base_idx: 0,
-            record_count: 0,
-            seq_buf: Vec::with_capacity(n * 150),
-            qual_buf: Vec::with_capacity(n * 150),
-            id_buf: Vec::with_capacity(n * 30),
-            seq_lens: Vec::with_capacity(n),
-            qual_lens: Vec::with_capacity(n),
-            id_lens: Vec::with_capacity(n),
-        }
-    }
-
-    #[inline]
-    pub fn push(&mut self, id: &[u8], seq: &[u8], qual: &[u8]) {
-        self.id_buf.extend_from_slice(id);
-        self.id_lens.push(id.len() as u32);
-        self.seq_buf.extend_from_slice(seq);
-        self.seq_lens.push(seq.len() as u32);
-        self.qual_buf.extend_from_slice(qual);
-        self.qual_lens.push(qual.len() as u32);
-        self.record_count += 1;
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.record_count == 0
-    }
-}
-
-#[derive(Default)]
 pub struct BatchStats {
     pub record_count: u64,
     pub total_bases: u64,
-    pub q30_bases: u64,
-    pub qual_prob_sum: f64,
+    pub qual_hist: [u64; 93],
     pub min_len: usize,
     pub max_len: usize,
-    pub length_counts: HashMap<usize, u64>,
+    pub length_counts_small: [u64; 512],
+    pub length_counts_large: HashMap<usize, u64>,
+    pub total_errors: u64,
     pub errors: Vec<String>,
+}
+
+impl Default for BatchStats {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BatchStats {
     pub fn new() -> Self {
         Self {
+            record_count: 0,
+            total_bases: 0,
+            qual_hist: [0; 93],
             min_len: usize::MAX,
-            ..Default::default()
+            max_len: 0,
+            length_counts_small: [0; 512],
+            length_counts_large: HashMap::new(),
+            total_errors: 0,
+            errors: Vec::new(),
         }
     }
 
-    pub fn merge(&mut self, other: BatchStats) {
+    pub fn merge(&mut self, other: BatchStats, max_errors: usize) {
         self.record_count += other.record_count;
         self.total_bases += other.total_bases;
-        self.q30_bases += other.q30_bases;
-        self.qual_prob_sum += other.qual_prob_sum;
+        for (dst, src) in self.qual_hist.iter_mut().zip(other.qual_hist.iter()) {
+            *dst += *src;
+        }
         self.min_len = self.min_len.min(other.min_len);
         self.max_len = self.max_len.max(other.max_len);
-        for (k, v) in other.length_counts {
-            *self.length_counts.entry(k).or_insert(0) += v;
+        for (dst, src) in self
+            .length_counts_small
+            .iter_mut()
+            .zip(other.length_counts_small.iter())
+        {
+            *dst += *src;
         }
-        self.errors.extend(other.errors);
+        for (k, v) in other.length_counts_large {
+            *self.length_counts_large.entry(k).or_insert(0) += v;
+        }
+        self.total_errors += other.total_errors;
+        if self.errors.len() < max_errors {
+            let remaining = max_errors - self.errors.len();
+            self.errors.extend(other.errors.into_iter().take(remaining));
+        }
+    }
+
+    pub fn q30_bases(&self) -> u64 {
+        self.qual_hist[30..].iter().sum()
+    }
+
+    pub fn avg_qual(&self, ptable: &[f64; 93]) -> f64 {
+        if self.total_bases == 0 {
+            return 0.0;
+        }
+        let prob_sum: f64 = self
+            .qual_hist
+            .iter()
+            .enumerate()
+            .filter(|(_, &cnt)| cnt > 0)
+            .map(|(phred, &cnt)| ptable[phred] * cnt as f64)
+            .sum();
+        let mean_err = prob_sum / self.total_bases as f64;
+        -10.0 * mean_err.log10()
+    }
+
+    pub fn sorted_length_counts(&self) -> Vec<(usize, u64)> {
+        let mut counts = Vec::new();
+        for (len, &cnt) in self.length_counts_small.iter().enumerate() {
+            if cnt > 0 {
+                counts.push((len, cnt));
+            }
+        }
+        let mut large: Vec<(usize, u64)> = self
+            .length_counts_large
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        large.sort_by_key(|&(k, _)| k);
+        counts.extend(large);
+        counts
     }
 }

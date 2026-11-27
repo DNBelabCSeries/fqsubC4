@@ -2,34 +2,39 @@ pub mod cli;
 pub mod processor;
 pub mod types;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
 use crossbeam::channel;
 use indicatif::{ProgressBar, ProgressStyle};
-use needletail::parse_fastx_file;
+use std::path::Path;
 use std::thread;
 use std::time::Instant;
 
+use crate::batch::{FastqChunkReader, RawChunk, RAW_CHUNK_SIZE};
 use crate::validator::cli::Args;
-use crate::validator::processor::{phred_table, process_batch};
-use crate::validator::types::{BatchStats, PackedBatch};
+use crate::validator::processor::{phred_table, process_chunk};
+use crate::validator::types::BatchStats;
 
-fn verify_file(
+const MAX_ERRORS: usize = 20;
+
+pub fn verify_file(
     file_path: &str,
     n_threads: usize,
     expected_len: Option<usize>,
     max_records: usize,
 ) -> Result<()> {
-    const MAX_ERRORS: usize = 20;
-    const BATCH_SIZE: usize = 100_000;
-
+    let n_threads = n_threads.max(1);
     println!("\n>>> [{}] Verifying...", file_path);
 
-    // Channels
-    let (batch_tx, batch_rx) = channel::bounded::<PackedBatch>(n_threads + 2);
+    let buffer_size = n_threads + 2;
+    let (chunk_tx, chunk_rx) = channel::bounded::<RawChunk>(buffer_size);
     let (stats_tx, stats_rx) = channel::bounded::<BatchStats>(n_threads * 4);
+    let (pool_tx, pool_rx) = channel::bounded::<RawChunk>(buffer_size);
 
-    // Progress bar
+    for _ in 0..buffer_size {
+        let _ = pool_tx.send(RawChunk::with_capacity(RAW_CHUNK_SIZE + 64 * 1024));
+    }
+
     let pb = ProgressBar::new_spinner();
     pb.set_style(
         ProgressStyle::default_spinner()
@@ -38,74 +43,60 @@ fn verify_file(
     );
     pb.enable_steady_tick(std::time::Duration::from_millis(100));
 
-    // Worker threads
-    let mut workers = Vec::new();
+    let mut workers = Vec::with_capacity(n_threads);
     for _ in 0..n_threads {
-        let rx = batch_rx.clone();
+        let rx = chunk_rx.clone();
         let tx = stats_tx.clone();
+        let p_tx = pool_tx.clone();
         workers.push(thread::spawn(move || {
-            while let Ok(batch) = rx.recv() {
-                let stats = process_batch(batch, expected_len, MAX_ERRORS);
+            while let Ok(mut chunk) = rx.recv() {
+                let stats = process_chunk(&chunk, expected_len, MAX_ERRORS);
+                chunk.clear();
+                let _ = p_tx.send(chunk);
                 let _ = tx.send(stats);
             }
         }));
     }
-    drop(batch_rx);
+    drop(chunk_rx);
+    drop(pool_tx);
     drop(stats_tx);
 
-    // Stats merger thread
     let merger = thread::spawn(move || {
         let mut global = BatchStats::new();
         while let Ok(s) = stats_rx.recv() {
-            global.merge(s);
+            global.merge(s, MAX_ERRORS);
         }
         global
     });
 
     let start = Instant::now();
-    let mut reader =
-        parse_fastx_file(file_path).with_context(|| format!("Failed to open {}", file_path))?;
+    let mut reader = FastqChunkReader::from_path(Path::new(file_path))?;
 
-    let mut total_sent: u64 = 0;
-    let mut batch = PackedBatch::with_capacity(BATCH_SIZE);
-    let mut batch_base_idx: u64 = 0;
+    let mut total_sent: usize = 0;
+    let mut parse_error: Option<anyhow::Error> = None;
 
-    while let Some(record) = reader.next() {
-        match record {
-            Ok(rec) => {
-                batch.push(rec.id(), rec.seq().as_ref(), rec.qual().unwrap_or(&[]));
-                total_sent += 1;
-
-                if total_sent % 100_000 == 0 {
-                    pb.set_position(total_sent);
-                }
-
-                if batch.record_count >= BATCH_SIZE {
-                    batch.base_idx = batch_base_idx;
-                    let to_send =
-                        std::mem::replace(&mut batch, PackedBatch::with_capacity(BATCH_SIZE));
-                    let _ = batch_tx.send(to_send);
-                    batch_base_idx += BATCH_SIZE as u64;
-                }
-
-                if total_sent as usize >= max_records {
+    while total_sent < max_records {
+        let remaining = max_records - total_sent;
+        let buf = pool_rx
+            .recv()
+            .unwrap_or_else(|_| RawChunk::with_capacity(RAW_CHUNK_SIZE + 64 * 1024));
+        match reader.next_chunk(buf, Some(remaining)) {
+            Ok(Some(chunk)) => {
+                total_sent += chunk.record_count;
+                pb.set_position(total_sent as u64);
+                if chunk_tx.send(chunk).is_err() {
                     break;
                 }
             }
+            Ok(None) => break,
             Err(e) => {
-                pb.finish_and_clear();
-                anyhow::bail!("Parse error at record {}: {}", total_sent + 1, e);
+                parse_error = Some(e);
+                break;
             }
         }
     }
 
-    // Send remaining records
-    if !batch.is_empty() {
-        batch.base_idx = batch_base_idx;
-        let _ = batch_tx.send(batch);
-    }
-
-    drop(batch_tx);
+    drop(chunk_tx);
     for w in workers {
         let _ = w.join();
     }
@@ -114,9 +105,13 @@ fn verify_file(
     let elapsed = start.elapsed();
     pb.finish_and_clear();
 
-    // Report
+    if let Some(err) = parse_error {
+        return Err(err);
+    }
+
     let record_count = stats.record_count;
-    let is_uniform = stats.length_counts.len() == 1;
+    let sorted_lengths = stats.sorted_length_counts();
+    let is_uniform = sorted_lengths.len() == 1;
 
     let avg_len = if record_count > 0 {
         stats.total_bases as f64 / record_count as f64
@@ -124,20 +119,19 @@ fn verify_file(
         0.0
     };
 
-    let avg_qual = if stats.total_bases > 0 {
-        let mean_err = stats.qual_prob_sum / stats.total_bases as f64;
-        -10.0 * mean_err.log10()
-    } else {
-        0.0
-    };
-
+    let avg_qual = stats.avg_qual(phred_table());
+    let q30_bases = stats.q30_bases();
     let q30_pct = if stats.total_bases > 0 {
-        stats.q30_bases as f64 / stats.total_bases as f64 * 100.0
+        q30_bases as f64 / stats.total_bases as f64 * 100.0
     } else {
         0.0
     };
 
-    let rate = record_count as f64 / elapsed.as_secs_f64();
+    let rate = if elapsed.as_secs_f64() > 0.0 {
+        record_count as f64 / elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
 
     println!();
     println!("══════════════════════════════════════════");
@@ -159,33 +153,30 @@ fn verify_file(
     println!("  Avg quality (Q)  : {:.2}", avg_qual);
     println!(
         "  Q30 bases        : {} / {} ({:.1}%)",
-        stats.q30_bases, stats.total_bases, q30_pct
+        q30_bases, stats.total_bases, q30_pct
     );
     println!("  Processing time  : {:.2?}", elapsed);
     println!("  Processing rate  : {:.0} reads/sec", rate);
 
-    if !is_uniform && stats.length_counts.len() <= 15 {
+    if !is_uniform && !sorted_lengths.is_empty() && sorted_lengths.len() <= 15 {
         println!();
         println!("  Length distribution:");
-        let mut lens: Vec<_> = stats.length_counts.iter().collect();
-        lens.sort_by_key(|(&k, _)| k);
-        for (len, cnt) in lens {
+        for (len, cnt) in sorted_lengths {
             println!("    {:>6} bp : {} reads", len, cnt);
         }
     }
 
     println!();
-    let error_count = stats.errors.len();
-    if error_count == 0 {
+    if stats.total_errors == 0 {
         println!("  Validation       : PASSED ✓  (no errors found)");
     } else {
         println!(
             "  Validation       : FAILED ✗  ({} error(s){})",
-            error_count,
-            if error_count >= MAX_ERRORS {
-                ", first 20 shown"
+            stats.total_errors,
+            if stats.total_errors as usize > stats.errors.len() {
+                format!(", first {} shown", stats.errors.len())
             } else {
-                ""
+                String::new()
             }
         );
         println!();
@@ -225,6 +216,7 @@ pub fn run() -> Result<()> {
     }
     println!("══════════════════════════════════════════");
 
+    let mut failed_files = Vec::new();
     for file_path in files {
         if let Err(e) = verify_file(
             file_path,
@@ -233,8 +225,16 @@ pub fn run() -> Result<()> {
             args.max_records.unwrap_or(usize::MAX),
         ) {
             eprintln!("\nError verifying {}: {:?}", file_path, e);
-            std::process::exit(1);
+            failed_files.push(file_path.to_string());
         }
+    }
+
+    if !failed_files.is_empty() {
+        anyhow::bail!(
+            "{} file(s) failed validation: {}",
+            failed_files.len(),
+            failed_files.join(", ")
+        );
     }
 
     Ok(())

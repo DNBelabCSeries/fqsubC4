@@ -1,79 +1,86 @@
-use anyhow::Result;
-use flate2::write::GzEncoder;
-use flate2::Compression;
-use std::io::Write;
+use anyhow::{Context, Result};
+use libdeflater::Compressor;
 
-use crate::extractor::cli::Region;
-use crate::extractor::types::{PackedBatch, ProcessedBatch};
+use crate::batch::{strip_cr, RawChunk};
+use crate::extractor::presets::Region;
+use crate::extractor::types::ProcessedBatch;
 
-pub fn process_batch(
-    batch: PackedBatch,
+pub(super) struct FastqRecord<'a> {
+    pub header: &'a [u8],
+    pub seq: &'a [u8],
+    pub qual: &'a [u8],
+}
+
+pub(super) fn read_record<'a>(data: &mut &'a [u8], record_no: u64) -> Result<FastqRecord<'a>> {
+    let mut line = |name| {
+        let end = memchr::memchr(b'\n', data)
+            .with_context(|| format!("Malformed FASTQ {name} at record {record_no}"))?;
+        let bytes = strip_cr(&data[..end]);
+        *data = &data[end + 1..];
+        Ok::<_, anyhow::Error>(bytes)
+    };
+
+    let header = line("header")?;
+    if !header.starts_with(b"@") {
+        anyhow::bail!("Invalid FASTQ header at record {record_no}: expected '@'");
+    }
+    let seq = line("sequence")?;
+    if !line("'+' line")?.starts_with(b"+") {
+        anyhow::bail!("Invalid FASTQ '+' separator at record {record_no}");
+    }
+    let qual = line("quality")?;
+    if seq.len() != qual.len() {
+        anyhow::bail!(
+            "Invalid FASTQ at record {record_no}: sequence length {} differs from quality length {}",
+            seq.len(),
+            qual.len()
+        );
+    }
+    Ok(FastqRecord { header, seq, qual })
+}
+
+pub fn process_chunk(
+    chunk: &RawChunk,
     regions: &[Region],
-    compress: bool,
+    raw_buffer: &mut Vec<u8>,
+    compressor: &mut Option<Compressor>,
 ) -> Result<ProcessedBatch> {
-    let mut raw_buffer =
-        Vec::with_capacity(batch.seq_buf.len() + batch.id_buf.len() + batch.record_count * 5);
-    let record_count = batch.record_count;
+    raw_buffer.clear();
+    raw_buffer.reserve(chunk.data.len());
 
-    let mut seq_off = 0usize;
-    let mut qual_off = 0usize;
-    let mut id_off = 0usize;
+    let mut data = chunk.data.as_slice();
+    let mut record_no = chunk.base_idx;
+    while !data.is_empty() {
+        record_no += 1;
+        let FastqRecord { header, seq, qual } = read_record(&mut data, record_no)?;
 
-    for i in 0..record_count {
-        let seq_len = batch.seq_lens[i] as usize;
-        let qual_len = batch.qual_lens[i] as usize;
-        let id_len = batch.id_lens[i] as usize;
-
-        let seq = &batch.seq_buf[seq_off..seq_off + seq_len];
-        let qual = if qual_len > 0 {
-            &batch.qual_buf[qual_off..qual_off + qual_len]
-        } else {
-            &[]
-        };
-        let id = &batch.id_buf[id_off..id_off + id_len];
-
-        seq_off += seq_len;
-        qual_off += qual_len;
-        id_off += id_len;
-
-        raw_buffer.push(b'@');
-        raw_buffer.extend_from_slice(id);
+        raw_buffer.extend_from_slice(header);
         raw_buffer.push(b'\n');
-
         for region in regions {
-            let end = seq.len().min(region.end);
-            if region.start < end {
-                raw_buffer.extend_from_slice(&seq[region.start..end]);
-            }
+            raw_buffer.extend_from_slice(region.slice(seq));
         }
         raw_buffer.extend_from_slice(b"\n+\n");
-
-        if qual_len > 0 {
-            for region in regions {
-                let end = qual.len().min(region.end);
-                if region.start < end {
-                    raw_buffer.extend_from_slice(&qual[region.start..end]);
-                }
-            }
+        for region in regions {
+            raw_buffer.extend_from_slice(region.slice(qual));
         }
         raw_buffer.push(b'\n');
     }
 
-    // Compress if needed — use fast (level 1) for best speed/size tradeoff
-    let final_data = if compress {
-        let mut encoder = GzEncoder::new(
-            Vec::with_capacity(raw_buffer.len() / 2),
-            Compression::fast(),
-        );
-        encoder.write_all(&raw_buffer)?;
-        encoder.finish()?
+    let final_data = if let Some(comp) = compressor.as_mut() {
+        let max_len = comp.gzip_compress_bound(raw_buffer.len());
+        let mut out = vec![0u8; max_len];
+        let actual_len = comp
+            .gzip_compress(raw_buffer, &mut out)
+            .map_err(|e| anyhow::anyhow!("libdeflater gzip compression failed: {:?}", e))?;
+        out.truncate(actual_len);
+        out
     } else {
-        raw_buffer
+        std::mem::take(raw_buffer)
     };
 
     Ok(ProcessedBatch {
         data: final_data,
-        record_count,
-        batch_index: batch.batch_index,
+        record_count: chunk.record_count,
+        batch_index: chunk.chunk_index,
     })
 }
